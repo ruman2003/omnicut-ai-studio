@@ -5,10 +5,13 @@ Managed by: Agent Khushi (Executive Secretary & Notification Director).
 Key Capabilities:
 1. Dispatches high-priority production & anomaly alerts to the Studio Administrator.
 2. Formats messages with the signature subject line:
-   "Subject: Supervisor Khushi - [ACTION/REPORT] for your project"
-3. Alerts on pipeline pause/maintenance (e.g. 15-20 minutes maintenance for model swap).
+   "Supervisor Khushi: [ACTION/REPORT] [OmniCut AI Studio]"
+3. Real Outbound Delivery:
+   - Real SMTP (Gmail, Outlook, Brevo, Resend) when SMTP credentials exist in .env
+   - Native Windows Desktop Alert (Action Center notification)
+   - Local audited dispatch ledger (data/khushi_dispatches.jsonl)
 4. Ephemeral Credential Intake Portal:
-   Provides a private, secure one-time session to safely input missing API keys (Instagram, YouTube, Groq),
+   Provides a private, secure one-time session to safely input missing API keys (Instagram, YouTube, Groq, Kimi),
    validates them, updates the local environment, and immediately destroys the temporary portal.
 """
 from dataclasses import dataclass, field
@@ -16,6 +19,11 @@ from typing import Dict, Any, List, Optional
 from datetime import datetime, timezone
 import json
 import uuid
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+import subprocess
+import tempfile
 from pathlib import Path
 import os
 
@@ -31,6 +39,8 @@ class MailMessage:
     requires_input: bool = False
     intake_token: Optional[str] = None
     delivered: bool = False
+    smtp_sent: bool = False
+    desktop_alerted: bool = False
 
 @dataclass
 class EphemeralSession:
@@ -47,7 +57,7 @@ class KhushiMailer:
     def __init__(self, dispatch_log_path: Optional[Path] = None, env_path: Optional[Path] = None):
         self.agent_name = "Khushi"
         self.agent_title = "Executive Supervisor & Administrator Envoy"
-        self.sender_address = "khushi.omnicut@autonomous.studio"
+        self.sender_address = os.getenv("SMTP_FROM_EMAIL") or "khushi.omnicut@autonomous.studio"
         self.dispatch_log_path = dispatch_log_path or Path("data/khushi_dispatches.jsonl")
         self.env_path = env_path or Path(".env")
         self._active_sessions: Dict[str, EphemeralSession] = {}
@@ -59,7 +69,8 @@ class KhushiMailer:
         content: str,
         urgency: str = "NORMAL",
         requires_input: bool = False,
-        secret_key_name: Optional[str] = None
+        secret_key_name: Optional[str] = None,
+        trigger_desktop_alert: bool = True
     ) -> MailMessage:
         """Constructs and dispatches an official message from Agent Khushi."""
         msg_id = str(uuid.uuid4())[:8]
@@ -95,12 +106,14 @@ class KhushiMailer:
             f"OmniCut AI Studio (0.01% Standard)"
         ])
 
+        full_body = "\n".join(body_lines)
+
         msg = MailMessage(
             message_id=msg_id,
             sender=f"{self.agent_name} <{self.sender_address}>",
             recipient=recipient,
             subject=subject,
-            body="\n".join(body_lines),
+            body=full_body,
             urgency=urgency,
             timestamp=timestamp,
             requires_input=requires_input,
@@ -108,8 +121,76 @@ class KhushiMailer:
             delivered=True
         )
 
+        # 1. Attempt real SMTP delivery if configured
+        smtp_success = self._send_smtp(msg)
+        msg.smtp_sent = smtp_success
+
+        # 2. Trigger desktop alert on Windows
+        if trigger_desktop_alert:
+            desktop_success = self._trigger_windows_alert(subject, topic)
+            msg.desktop_alerted = desktop_success
+
+        # 3. Record in persistent dispatch ledger
         self._record_dispatch(msg)
         return msg
+
+    def _send_smtp(self, msg: MailMessage) -> bool:
+        """Sends real outbound email via SMTP if credentials exist in environment."""
+        host = os.getenv("SMTP_HOST")
+        port = int(os.getenv("SMTP_PORT", "587"))
+        user = os.getenv("SMTP_USER")
+        password = os.getenv("SMTP_PASS")
+
+        if not host or not user or not password:
+            return False
+
+        try:
+            mime = MIMEMultipart()
+            mime["From"] = f"{self.agent_name} <{user}>"
+            mime["To"] = msg.recipient
+            mime["Subject"] = msg.subject
+            mime.attach(MIMEText(msg.body, "plain", "utf-8"))
+
+            if port == 465:
+                server = smtplib.SMTP_SSL(host, port, timeout=10)
+            else:
+                server = smtplib.SMTP(host, port, timeout=10)
+                server.starttls()
+
+            server.login(user, password)
+            server.send_message(mime)
+            server.quit()
+            return True
+        except Exception:
+            return False
+
+    def _trigger_windows_alert(self, title: str, text: str) -> bool:
+        """Triggers clean Windows balloon notification."""
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=".ps1", delete=False, encoding="utf-8") as f:
+                ps_code = f"""
+Add-Type -AssemblyName System.Windows.Forms
+$balloon = New-Object System.Windows.Forms.NotifyIcon
+$balloon.Icon = [System.Drawing.SystemIcons]::Information
+$balloon.BalloonTipTitle = '{title[:60]}'
+$balloon.BalloonTipText = '{text[:120]}'
+$balloon.Visible = $True
+$balloon.ShowBalloonTip(3500)
+Start-Sleep -Milliseconds 800
+$balloon.Dispose()
+"""
+                f.write(ps_code)
+                ps_path = f.name
+
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps_path],
+                capture_output=True,
+                timeout=5
+            )
+            Path(ps_path).unlink(missing_ok=True)
+            return True
+        except Exception:
+            return False
 
     def notify_maintenance_pause(self, recipient: str, reason: str, expected_minutes: int = 20) -> MailMessage:
         """Notifies the administrator when the studio pauses for maintenance or model testing."""
@@ -154,7 +235,6 @@ class KhushiMailer:
         session.fulfilled = True
         del self._active_sessions[session_id]
 
-        # Log confirmation
         return {
             "success": True,
             "key_name": key_name,
@@ -191,7 +271,9 @@ class KhushiMailer:
             "urgency": msg.urgency,
             "timestamp": msg.timestamp,
             "requires_input": msg.requires_input,
-            "intake_token": msg.intake_token
+            "intake_token": msg.intake_token,
+            "smtp_sent": msg.smtp_sent,
+            "desktop_alerted": msg.desktop_alerted
         }
         with open(self.dispatch_log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(record) + "\n")
