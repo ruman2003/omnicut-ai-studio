@@ -7,7 +7,10 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Dict, Any, List
 
+from dotenv import load_dotenv
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT_DIR / ".env")
 
 @dataclass
 class StudioConfig:

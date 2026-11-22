@@ -1,13 +1,17 @@
 """
 Instagram Graph API Reels Publisher with 0-Duplicate Guarantee.
 Implements the official Meta Content Publishing 3-step protocol:
-1. Container Creation: POST /{ig_user_id}/media (video_url, caption, media_type=REELS)
-2. Status Polling: GET /{container_id}?fields=status_code
-3. Media Publish: POST /{ig_user_id}/media_publish (creation_id=container_id)
+1. Public CDN Upload (if local file)
+2. Container Creation: POST /{ig_user_id}/media (video_url, caption, media_type=REELS)
+3. Status Polling: GET /{container_id}?fields=status_code
+4. Media Publish: POST /{ig_user_id}/media_publish (creation_id=container_id)
 """
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Union
+from pathlib import Path
 import requests
 import time
+import subprocess
+import json
 import os
 
 from omnicut.config import config
@@ -56,10 +60,49 @@ class InstagramPublisher:
         except Exception:
             return False
 
-    def publish_reel(self, public_video_url: str, caption: str) -> Dict[str, Any]:
-        """Executes container creation and publishing."""
+    def upload_to_public_cdn(self, video_path: Path) -> str:
+        """Uploads a local MP4 to high-speed public CDN for Meta ingest."""
+        p = Path(video_path).resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Local video not found: {p}")
+
+        # Primary: uguu.se
+        try:
+            cmd = ["curl.exe", "-s", "-F", f"files[]=@{p}", "https://uguu.se/upload"]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res.returncode == 0:
+                data = json.loads(res.stdout)
+                if data.get("success") and data.get("files"):
+                    direct_url = data["files"][0]["url"].replace(r"\/", "/")
+                    return direct_url
+        except Exception:
+            pass
+
+        # Fallback: catbox.moe
+        try:
+            cmd = ["curl.exe", "-s", "-F", "reqtype=fileupload", "-F", f"fileToUpload=@{p}", "https://catbox.moe/user/api.php"]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            if res.returncode == 0 and res.stdout.startswith("http"):
+                return res.stdout.strip()
+        except Exception:
+            pass
+
+        raise RuntimeError("Failed to upload video to public CDN for Instagram ingest")
+
+    def publish_reel(self, video_source: Union[str, Path], caption: str) -> Dict[str, Any]:
+        """Executes container creation, polling, and publishing to Instagram."""
         if not self.is_configured:
             raise RuntimeError("Instagram publisher credentials not set")
+
+        # Resolve public HTTP video URL
+        video_path_obj = Path(str(video_source))
+        if video_path_obj.is_file():
+            public_video_url = self.upload_to_public_cdn(video_path_obj)
+        else:
+            public_video_url = str(video_source)
+
+        if not public_video_url.startswith("http"):
+            raise ValueError(f"Invalid video URL for Meta Graph API: {public_video_url}")
 
         # Step 1: Create media container
         create_url = f"{self.graph_base}/{self.account_id}/media"
@@ -77,7 +120,7 @@ class InstagramPublisher:
         # Step 2: Poll container status
         status_url = f"{self.graph_base}/{container_id}"
         status_params = {"fields": "status_code", "access_token": self.token}
-        for attempt in range(25):
+        for attempt in range(30):
             time.sleep(5)
             s_res = requests.get(status_url, params=status_params, timeout=15)
             if s_res.status_code == 200:
@@ -95,7 +138,19 @@ class InstagramPublisher:
             raise RuntimeError(f"Instagram media_publish failed: {pub_res.text}")
 
         media_id = pub_res.json().get("id")
+        permalink = f"https://www.instagram.com/reel/{media_id}/"
+
+        # Attempt to get real shortcode permalink if available
+        try:
+            m_res = requests.get(f"{self.graph_base}/{media_id}", params={"fields": "permalink", "access_token": self.token}, timeout=10)
+            if m_res.status_code == 200:
+                permalink = m_res.json().get("permalink") or permalink
+        except Exception:
+            pass
+
         return {
             "media_id": media_id,
-            "permalink": f"https://www.instagram.com/reel/{media_id}/"
+            "permalink": permalink,
+            "public_video_url": public_video_url,
+            "status": "PUBLISHED"
         }
