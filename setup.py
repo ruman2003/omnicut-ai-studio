@@ -13,6 +13,7 @@ setup(
         "numpy",
         "SQLAlchemy",
         "requests",
+        "python-dotenv",
         "yt-dlp",
         "fastapi",
         "uvicorn",
